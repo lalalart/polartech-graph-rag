@@ -119,6 +119,35 @@ def _entity(raw_type, raw_name, chunk_codes: set[str], text: str, vocab: dict[st
     return None
 
 
+def _discontinued(text: str) -> set[str]:
+    """Коды деталей, о которых прямо сказано «снята с производства»: последний код перед этими словами в предложении."""
+    codes = set()
+    for match in _DISCONTINUED.finditer(text):
+        found = find_codes(re.split(r"[.!?\n]", text[: match.start()])[-1])
+        if found:
+            codes.add(found[-1])
+    return codes
+
+
+SELF_LOOP_HINT = (
+    "Связь соединяет две разные сущности: начало и конец не могут совпадать. Например, старая деталь REPLACED_BY "
+    "новая деталь; модель из строки «Оборудование» FAILED узел из строки «Диагностика показала отказ узла»."
+)
+
+
+def _merge(first: ExtractionResult, second: ExtractionResult) -> ExtractionResult:
+    entities = {e.node_id: e for e in [*first.entities, *second.entities]}
+    relations = {(r.subject.node_id, r.type, r.object.node_id): r for r in [*first.relations, *second.relations]}
+    return ExtractionResult(
+        first.chunk_id, first.doc_id, list(entities.values()), list(relations.values()), first.dropped + second.dropped
+    )
+
+
+def _self_loops(data: dict) -> int:
+    """Число связей, у которых модель поставила одну и ту же сущность в начало и в конец."""
+    return sum(1 for item in data["relations"] if isinstance(item, dict) and item.get("subject") == item.get("object"))
+
+
 def _allowed(relation: Relation, text: str) -> bool:
     if relation.type == "FAILED":
         return bool(_REPORT.search(text))
@@ -151,6 +180,11 @@ def _validate(data: dict, chunk: Chunk, vocab: dict[str, list[str]]) -> Extracti
                     # Перепутанное направление чинится, если типы концов однозначно его задают.
                     swapped = Relation(obj, item["type"], subject)
                     relation = swapped if swapped.matches_schema() else None
+                elif relation.type == "REPLACED_BY":
+                    # Типы концов одинаковы, поэтому направление замены задаёт текст: снятая деталь – начало.
+                    old = _discontinued(chunk.text)
+                    if obj.name in old and subject.name not in old:
+                        relation = Relation(obj, "REPLACED_BY", subject)
         if relation is None or not _allowed(relation, chunk.text):
             dropped += 1
             continue
@@ -174,12 +208,22 @@ def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
         {"role": "system", "content": _system_prompt(vocab)},
         {"role": "user", "content": f"Текст:\n{chunk.text}\nОтвет:"},
     ]
+    first: ExtractionResult | None = None
     for attempt in range(2):
         reply = llm.chat(messages, json_schema=EXTRACTION_SCHEMA, max_tokens=MAX_TOKENS)
         data = _parse(reply.content)
         if data is not None:
-            return _validate(data, chunk, vocab)
-        if attempt == 0:
+            result = _validate(data, chunk, vocab)
+            if first is not None:
+                return _merge(first, result)
+            if attempt == 1 or not _self_loops(data):
+                return result
+            # Модель замкнула связь на одну сущность, и эта связь отброшена: так теряются, например, замены
+            # в бюллетенях. Свой ответ в контексте модель повторяет дословно, поэтому повтор – исходный запрос
+            # с подсказкой, без её ответа. Подтверждённые кодом связи обеих попыток объединяются.
+            first = result
+            messages = [messages[0], {"role": "user", "content": f"Текст:\n{chunk.text}\n{SELF_LOOP_HINT}\nОтвет:"}]
+        elif attempt == 0:
             # Повтор с пояснением: тот же самый запрос вернул бы из кеша тот же ответ.
             messages = [
                 *messages,
@@ -190,4 +234,6 @@ def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
                     "Повтори ответ строго по схеме.",
                 },
             ]
+    if first is not None:
+        return first
     return ExtractionResult(chunk.chunk_id, chunk.doc_id)

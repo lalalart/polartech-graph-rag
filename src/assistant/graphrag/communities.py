@@ -1,9 +1,13 @@
 """Сообщества графа и их сводки. Требование FR-3."""
 
+import re
 from collections import Counter, defaultdict
 
 import networkx as nx
 
+from assistant.graphrag.textmatch import mentioned
+from assistant.infra.config import vocabulary
+from assistant.infra.grounding import find_codes
 from assistant.infra.llm import LLMClient
 from assistant.infra.schemas import Community
 
@@ -24,9 +28,10 @@ TYPE_TITLES = {
 SUMMARY_SYSTEM = (
     "Ты пишешь сводку фрагмента графа знаний сервисной службы «ПолярТех»: витрины «Арктика», моноблоки «Бриз», "
     "чиллеры «Гольфстрим». Пиши связный текст по-русски, не длиннее 120 слов. Используй только факты и числа "
-    "из списка, не пересчитывай их и не придумывай новых. Коды пиши точно. В первую очередь сохрани: какой узел "
-    "чаще всего отказывает в каждой линейке, у какой модели больше всего отказов, какие детали сняты "
-    "с производства и чем заменены."
+    "из списка, не пересчитывай их и не придумывай новых. Коды пиши точно. Если в списке есть строки «Линейка …», "
+    "начни с них: какой узел чаще всего отказывает в линейке и у какой модели больше всего отказов. Если таких "
+    "строк нет, не пиши «чаще всего» и «больше всего», а перечисли отказы из отчётов с числами. О деталях, снятых "
+    "с производства, пиши только по строке «Замены»."
 )
 
 
@@ -118,7 +123,7 @@ def _fact_sheet(community: Community, graph: nx.DiGraph) -> str:
     if failed:
         failed.sort(key=lambda item: (-item[2], item[0], item[1]))
         lines.append(
-            "Отказы по отчётам (модель – узел – число отчётов): "
+            "Отказы узлов этого фрагмента по отчётам, не рейтинг линейки (модель – узел – число отчётов): "
             + "; ".join(f"{_name(graph, u)} – {_name(graph, v)} – {w}" for u, v, w in failed[:25])
             + "."
         )
@@ -156,6 +161,42 @@ def _fact_sheet(community: Community, graph: nx.DiGraph) -> str:
     return sheet[:MAX_SHEET_CHARS]
 
 
+_LINE_TOP = re.compile(r"Линейка «([^»]+)» \([^)]*\): отказы по (?:узлам за все отчёты|моделям): (.+?) – \d")
+_RANKING = re.compile(r"чаще всего|больше всего|наибольш|наиболее част", re.IGNORECASE)
+_REPLACED = re.compile(r"снят|замен", re.IGNORECASE)
+_NUMBER = re.compile(r"(?<![\w-])\d+(?![\w-])")
+
+
+def _unsupported(summary: str, sheet: str) -> list[str]:
+    """Утверждения сводки, которых нет в листе фактов, и пропущенные подсчёты. Пустой список – сводка годится."""
+    problems = [f"код {code}" for code in sorted(set(find_codes(summary)) - set(find_codes(sheet)))]
+    problems += [f"число {n}" for n in sorted(set(_NUMBER.findall(summary)) - set(_NUMBER.findall(sheet)))]
+    if _REPLACED.search(summary) and "->" not in sheet:
+        problems.append("замена, которой нет в фактах")
+    tops: dict[str, set[str]] = defaultdict(set)
+    for line, name in _LINE_TOP.findall(sheet):
+        tops[line].add(name)
+    # Полнота: подсчёты по линейке – главное для обзорных вопросов, их сводка терять не должна.
+    for name in sorted(set().union(*tops.values())):
+        if name not in summary and not mentioned(name, summary):
+            problems.append(f"пропущено {name}")
+    summary_codes = set(find_codes(summary))
+    for listed in re.findall(r"снятые с производства: (.+)", sheet):
+        for chain in listed.split(";"):
+            old = find_codes(chain)[:1]
+            if old and old[0] not in summary_codes:
+                problems.append(f"пропущена снятая деталь {old[0]}")
+    known_lines = vocabulary().get("ProductLine", [])
+    for sentence in re.split(r"(?<=[.!?])\s+", summary):
+        if not _RANKING.search(sentence):
+            continue
+        named = [line for line in known_lines if line in sentence] or list(tops)
+        candidates = {name for line in named for name in tops.get(line, ())}
+        if not any(name in sentence or mentioned(name, sentence) for name in candidates):
+            problems.append(f"«чаще всего» без подсчёта: {sentence[:60]}")
+    return problems
+
+
 def _limit_words(text: str, limit: int = MAX_WORDS) -> str:
     words = text.split()
     return " ".join(words[:limit])
@@ -175,4 +216,8 @@ def summarize_community(community: Community, graph: nx.DiGraph, llm: LLMClient)
         max_tokens=400,
     )
     summary = _limit_words(reply.content.strip())
-    return summary or _limit_words(sheet)
+    if summary and not _unsupported(summary, sheet):
+        return summary
+    # Сводка не подтверждена листом фактов: вместо неё сам лист, подсчёты впереди, состав фрагмента в конце.
+    rows = sheet.split("\n")
+    return _limit_words("\n".join(rows[1:] + rows[:1]))
