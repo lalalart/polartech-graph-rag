@@ -37,6 +37,11 @@ SYSTEM = (
     "В ответе назови деталь, а если о них спрашивали – остаток (шт.) и цену (руб.)."
 )
 
+NO_TOOLS_NOTE = (
+    "Ты не вызвал ни одного инструмента, а отвечать можно только по их результатам. Вызови search_knowledge "
+    "(обзорный вопрос – summarize_topic, остаток – check_stock, цена – get_price)."
+)
+
 _NUMBER = r"(?<![\w-])(?:\d{1,3}(?:[   ]\d{3})+|\d+)(?![\w-])"
 _WITH_UNIT = re.compile(rf"({_NUMBER})\s*(руб|₽|шт)")
 _WORDS = {
@@ -192,11 +197,37 @@ def run_agent(
     session = _Session(question, tools, confirm)
     messages: list[dict] = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": question}]
     interrupted = False
+    nudged = reminded = corrected = checked = False
     answer = ""
     while True:
         reply = llm.chat(messages, tools=TOOL_SCHEMAS, max_tokens=600)
+        if not reply.tool_calls and not session.steps and not nudged:
+            # Ответ без единого инструмента ничем не подтверждён: модель отвечала «не найдено»,
+            # не заглянув в базу знаний. Один раз возвращаем её к инструментам.
+            nudged = True
+            messages += [{"role": "assistant", "content": reply.content}, {"role": "user", "content": NO_TOOLS_NOTE}]
+            continue
+        missing = _missing_tools(question, session) if not reply.tool_calls and not reminded else []
+        if missing:
+            # В вопросе спрашивают цену или остаток, а нужный инструмент ни разу не вызывался.
+            reminded = True
+            note = f"В вопросе спрашивают то, что знает только ERP. Вызови {' и '.join(missing)}, потом ответь."
+            messages += [{"role": "assistant", "content": reply.content}, {"role": "user", "content": note}]
+            continue
         if not reply.tool_calls:
             answer = reply.content.strip()
+            problems = _ungrounded(answer, question, session.observed())
+            if problems and not corrected:
+                # Сверка ответа (FR-10) внутри цикла: исправляя ответ, модель может вызвать инструмент,
+                # который пропустила, например check_stock вместо выдуманного остатка.
+                corrected = True
+                messages += [
+                    {"role": "assistant", "content": answer},
+                    {"role": "user", "content": _fix_note(problems, session)},
+                ]
+                continue
+            answer = NOT_FOUND if problems else answer
+            checked = True
             break
         messages.append(reply.as_message())
         for call in reply.tool_calls:
@@ -222,7 +253,8 @@ def run_agent(
             answer, _ = _answer_of(llm, [*messages, {"role": "user", "content": note}], None)
             break
 
-    answer = _checked_answer(answer, question, session, llm, messages)
+    if not checked:
+        answer = _checked_answer(answer, question, session, llm, messages)
     refused = answer == NOT_FOUND or _is_refusal(answer, session)
     if interrupted:
         answer = f"Работа прервана: исчерпан лимит в {max_steps} вызовов инструментов. {answer}".strip()
@@ -242,16 +274,47 @@ def run_agent(
     )
 
 
+_ASKS_PRICE = re.compile(r"сколько\s+стоит|цен[аыуе]|стоимост", re.IGNORECASE)
+_ASKS_STOCK = re.compile(r"на\s+склад|остат|сколько\s+штук|в\s+наличии", re.IGNORECASE)
+_ASKS_ORDER = re.compile(r"оформи(?:ть)?\s+заказ|\bзакажи\b|создай\s+заказ", re.IGNORECASE)
+
+
+def _missing_tools(question: str, session: _Session) -> list[str]:
+    """ERP-инструменты, о которых просит вопрос, но которые модель ни разу не вызывала.
+
+    Без этого модель отвечала «заказ оформлен», не вызвав create_service_order.
+    """
+    tried = {step.tool for step in session.steps}
+    missing = []
+    if _ASKS_STOCK.search(question) and "check_stock" not in tried:
+        missing.append("check_stock")
+    if _ASKS_PRICE.search(question) and "get_price" not in tried:
+        missing.append("get_price")
+    if _ASKS_ORDER.search(question) and "create_service_order" not in tried:
+        missing.append("create_service_order")
+    return missing
+
+
+def _fix_note(problems: list[str], session: _Session) -> str:
+    called = {step.tool for step in session.steps if step.error is None}
+    note = (
+        f"В ответе есть данные, которых нет ни в вопросе, ни в результатах инструментов: {', '.join(problems)}. "
+        "Исправь ответ: используй только полученные данные, ничего не добавляй."
+    )
+    if any(p.endswith("шт") for p in problems) and "check_stock" not in called:
+        note += " Остаток узнай через check_stock."
+    if any(p.endswith("руб") or p.endswith("₽") for p in problems) and "get_price" not in called:
+        note += " Цену узнай через get_price."
+    return note
+
+
 def _checked_answer(answer: str, question: str, session: _Session, llm: LLMClient, messages: list[dict]) -> str:
     """Сверка ответа с вопросом и результатами инструментов (FR-10): одна попытка исправить, потом отказ."""
     problems = _ungrounded(answer, question, session.observed())
     if not problems:
         return answer
-    fix = (
-        f"В ответе есть данные, которых нет ни в вопросе, ни в результатах инструментов: {', '.join(problems)}. "
-        "Исправь ответ: используй только полученные данные, ничего не добавляй."
-    )
-    retry = [*messages, {"role": "assistant", "content": answer}, {"role": "user", "content": fix}]
+    note = _fix_note(problems, session)
+    retry = [*messages, {"role": "assistant", "content": answer}, {"role": "user", "content": note}]
     corrected, _ = _answer_of(llm, retry, None)
     if corrected and not _ungrounded(corrected, question, session.observed()):
         return corrected

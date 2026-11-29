@@ -1,6 +1,7 @@
 """Два режима поиска по графу. Требования FR-4, FR-5 и FR-10."""
 
 import json
+import re
 from itertools import combinations
 
 import networkx as nx
@@ -60,6 +61,9 @@ REDUCE_SYSTEM = (
 )
 
 
+_NON_ANSWER = re.compile(r"\s*(?:в сводке\s+|сводка\s+|в базе знаний\s+)?(?:не |нет )", re.IGNORECASE)
+
+
 def _refusal() -> Answer:
     return Answer(NOT_FOUND, refused=True)
 
@@ -102,8 +106,21 @@ def _chain_edges(graph: nx.DiGraph, part: str) -> list[tuple[str, str]]:
         current = nxt[0]
 
 
+def _undirected(graph: nx.DiGraph) -> nx.Graph:
+    """Неориентированная копия с порядком соседей как в графе.
+
+    Представление `to_undirected(as_view=True)` перебирает соседей через объединение множеств, и порядок
+    зависит от случайного хеша строк в процессе. Тогда пути одной длины идут в разном порядке, запрос
+    к модели меняется от запуска к запуску и кеш перестаёт срабатывать.
+    """
+    undirected = nx.Graph()
+    undirected.add_nodes_from(graph)
+    undirected.add_edges_from(graph.edges())
+    return undirected
+
+
 def _path_edges(graph: nx.DiGraph, anchors: list[str]) -> list[tuple[str, str]]:
-    undirected = graph.to_undirected(as_view=True)
+    undirected = _undirected(graph)
     paths = []
     for a, b in combinations(anchors, 2):
         paths += nx.all_simple_paths(undirected, a, b, cutoff=MAX_PATH)
@@ -120,7 +137,7 @@ def _path_edges(graph: nx.DiGraph, anchors: list[str]) -> list[tuple[str, str]]:
 
 
 def _neighbourhood_edges(graph: nx.DiGraph, anchor: str) -> list[tuple[str, str]]:
-    undirected = graph.to_undirected(as_view=True)
+    undirected = _undirected(graph)
     depth = {anchor: 0}
     frontier = [anchor]
     for level in range(1, NEIGHBOURHOOD + 1):
@@ -159,7 +176,7 @@ def _fact(graph: nx.DiGraph, edge: tuple[str, str]) -> str:
 def _latest_replacements(graph: nx.DiGraph, text: str, edges: list[tuple[str, str]]) -> str:
     """Если ответ называет снятую деталь, но не её актуальную замену, дописывает замену из графа."""
     notes = []
-    mentioned = set(find_codes(text))
+    mentioned = list(dict.fromkeys(find_codes(text)))
     for code in mentioned:
         node = f"Part:{code}" if code_type(code) == "Part" else None
         if not node or node not in graph:
@@ -252,7 +269,8 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
             max_tokens=300,
         )
         parsed = _parse_partial(reply.content)
-        if parsed and parsed[1] > 0 and parsed[0]:
+        # «В сводке не указано…» – не ответ, даже если модель поставила ему оценку выше нуля.
+        if parsed and parsed[1] > 0 and parsed[0] and not _NON_ANSWER.match(parsed[0]):
             partials.append((parsed[1], parsed[0], community))
     if not partials:
         return _refusal()
