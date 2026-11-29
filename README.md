@@ -11,7 +11,7 @@
 ![Ruff](https://img.shields.io/badge/lint-Ruff-D7FF64?logo=ruff&logoColor=black)
 ![uv](https://img.shields.io/badge/env-uv-DE5FE9?logo=uv&logoColor=white)
 
-> **Решение (Михаил Деев, группа D4140).** Отчёт – [REPORT.pdf](REPORT.pdf), исходник – [report/REPORT.md](report/REPORT.md). Модель `qwen3:4b-instruct-2507-q4_K_M` в Ollama без Docker: команды `make` запускаются с `RUN="uv run"`. Все ответы модели лежат в `artifacts/llm_cache/`, поэтому `make index` и `make eval-all` повторяются из кеша за секунды. Кеш прогревался параллельно скриптами из `scripts/`.
+> **Решение (Михаил Деев, группа D4140).** Отчет: [REPORT.pdf](REPORT.pdf), исходный текст в [report/REPORT.md](report/REPORT.md). Модель `qwen3:4b-instruct-2507-q4_K_M` работала в Ollama без Docker, поэтому команды `make` запускались с `RUN="uv run"`. Все ответы модели лежат в `artifacts/llm_cache/`, так что `make index` и `make eval-all` повторяются из кеша за секунды. Кеш прогревался параллельно скриптами из `scripts/`, PDF собирается скриптом `report/build_pdf.py`.
 
 Ассистент отвечает диспетчеру сервисной службы по документам и данным учётной системы. Вам предстоит написать шесть модулей: извлечение графа знаний из документов, поиск по графу и агента с инструментами.
 
